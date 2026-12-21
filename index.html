@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>画面越し転送 受け取る</title>
+</head>
+<body>
+<script>
+{
+const dark = matchMedia("(prefers-color-scheme: dark)");
+const sync = () => document.documentElement.setAttribute("data-bs-theme", dark.matches ? "dark" : "light");
+sync();
+dark.addEventListener("change", sync);
+}
+</script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css">
+<div class="container py-3" style="max-width: 560px">
+<h1 class="h5 mb-3">受け取る</h1>
+<div class="ratio ratio-1x1 bg-black rounded overflow-hidden">
+<video id="video" class="object-fit-contain" muted playsinline></video>
+</div>
+<div class="progress mt-3" role="progressbar" aria-label="そろったブロック">
+<div class="progress-bar" id="bar" style="width: 0%"></div>
+</div>
+<div class="d-flex justify-content-between small text-body-secondary mt-1">
+<span id="count"></span>
+<span id="status" role="status">PCのQRコードに向けてください</span>
+</div>
+<div class="small text-body-secondary" id="meter"></div>
+<div class="d-flex gap-2 mt-3">
+<button class="btn btn-primary flex-fill" id="camera" type="button">カメラで読む</button>
+<button class="btn btn-outline-secondary flex-fill" id="pick" type="button">動画から読む</button>
+<input type="file" id="file" class="d-none" accept="video/*">
+</div>
+<div id="result" class="mt-4" hidden>
+<div id="media"></div>
+<div class="small text-body-secondary mt-2" id="summary"></div>
+<a class="btn btn-success mt-2" id="save">保存</a>
+</div>
+</div>
+
+<script>
+// 送る側（artifact）と受け取る側（CodePen）で同じ形式を使うため、両方がこのファイルを読む
+const MAGIC = 0x51;
+const FORMAT_VERSION = 1;
+const HEADER_BYTES = 18;
+const MODE = { ORDER: 0, RANDOM: 1, FOUNTAIN: 2 };
+const SOLITON_C = 0.05;
+const SOLITON_DELTA = 0.5;
+
+function mix32(value) {
+let x = value >>> 0;
+x ^= x >>> 16; x = Math.imul(x, 0x7feb352d);
+x ^= x >>> 15; x = Math.imul(x, 0x846ca68b);
+x ^= x >>> 16;
+return x >>> 0;
+}
+
+function mulberry32(seed) {
+let state = seed | 0;
+return function () {
+state = (state + 0x6d2b79f5) | 0;
+let t = Math.imul(state ^ (state >>> 15), 1 | state);
+t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+}
+
+function fnv1a(bytes) {
+let hash = 0x811c9dc5;
+for (let i = 0; i < bytes.length; i++) {
+hash ^= bytes[i];
+hash = Math.imul(hash, 0x01000193);
+}
+return hash >>> 0;
+}
+
+function xorInto(target, source) {
+for (let i = 0; i < source.length; i++) target[i] ^= source[i];
+}
+
+const solitonCdfCache = new Map();
+function robustSolitonCdf(blockCount) {
+const cached = solitonCdfCache.get(blockCount);
+if (cached) return cached;
+const k = blockCount;
+const spread = SOLITON_C * Math.log(k / SOLITON_DELTA) * Math.sqrt(k);
+const weights = new Float64Array(k + 1);
+weights[1] = 1 / k;
+for (let d = 2; d <= k; d++) weights[d] = 1 / (d * (d - 1));
+if (spread > 0) {
+const spike = Math.min(k, Math.max(1, Math.floor(k / spread)));
+for (let d = 1; d < spike; d++) weights[d] += spread / (d * k);
+weights[spike] += Math.max(0, (spread * Math.log(spread / SOLITON_DELTA)) / k);
+}
+let total = 0;
+for (let d = 1; d <= k; d++) total += weights[d];
+const cdf = new Float64Array(k + 1);
+let running = 0;
+for (let d = 1; d <= k; d++) {
+running += weights[d] / total;
+cdf[d] = running;
+}
+cdf[k] = 1;
+solitonCdfCache.set(blockCount, cdf);
+return cdf;
+}
+
+function fountainIndices(seed, blockCount) {
+if (blockCount === 1) return [0];
+const random = mulberry32(mix32(seed ^ 0x9e3779b9));
+const cdf = robustSolitonCdf(blockCount);
+const draw = random();
+let low = 1;
+let high = blockCount;
+while (low < high) {
+const mid = (low + high) >> 1;
+if (cdf[mid] >= draw) high = mid; else low = mid + 1;
+}
+const degree = low;
+if (degree * 2 > blockCount) {
+const order = Array.from({ length: blockCount }, (_, i) => i);
+for (let i = 0; i < degree; i++) {
+const j = i + Math.floor(random() * (blockCount - i));
+const swap = order[i]; order[i] = order[j]; order[j] = swap;
+}
+return order.slice(0, degree);
+}
+const picked = new Set();
+while (picked.size < degree) picked.add(Math.floor(random() * blockCount));
+return [...picked];
+}
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+function packContainer(meta, fileBytes) {
+const metaBytes = utf8Encoder.encode(JSON.stringify(meta));
+const container = new Uint8Array(4 + metaBytes.length + fileBytes.length);
+new DataView(container.buffer).setUint32(0, metaBytes.length);
+container.set(metaBytes, 4);
+container.set(fileBytes, 4 + metaBytes.length);
+return container;
+}
+
+function unpackContainer(container) {
+const metaLength = new DataView(container.buffer, container.byteOffset, container.byteLength).getUint32(0);
+const meta = JSON.parse(utf8Decoder.decode(container.subarray(4, 4 + metaLength)));
+return { meta, fileBytes: container.subarray(4 + metaLength) };
+}
+
+function sessionIdOf(container, blockSize) {
+return (fnv1a(container) ^ mix32(blockSize)) >>> 0;
+}
+
+class FrameEncoder {
+constructor(container, blockSize) {
+this.blockSize = blockSize;
+this.dataLength = container.length;
+this.blockCount = Math.max(1, Math.ceil(container.length / blockSize));
+this.padded = new Uint8Array(this.blockCount * blockSize);
+this.padded.set(container);
+this.sessionId = sessionIdOf(container, blockSize);
+this.counter = Math.floor(Math.random() * 0x40000000);
+}
+
+block(index) {
+return this.padded.subarray(index * this.blockSize, (index + 1) * this.blockSize);
+}
+
+next(mode, fps, codes) {
+const count = this.counter++;
+let seed;
+if (mode === MODE.ORDER) seed = count % this.blockCount;
+else if (mode === MODE.RANDOM) seed = Math.floor(Math.random() * this.blockCount);
+else seed = count >>> 0;
+const frame = new Uint8Array(HEADER_BYTES + this.blockSize);
+const view = new DataView(frame.buffer);
+frame[0] = MAGIC;
+frame[1] = (FORMAT_VERSION << 4) | mode;
+view.setUint32(2, this.sessionId);
+view.setUint32(6, this.dataLength);
+view.setUint16(10, this.blockSize);
+view.setUint32(12, seed);
+frame[16] = fps;
+frame[17] = codes;
+const indices = mode === MODE.FOUNTAIN ? fountainIndices(seed, this.blockCount) : [seed];
+const payload = frame.subarray(HEADER_BYTES);
+for (const index of indices) xorInto(payload, this.block(index));
+return { frame, seed, degree: indices.length };
+}
+}
+
+class FrameDecoder {
+constructor() {
+this.sessionId = null;
+this.complete = false;
+this.freshAtComplete = 0;
+this.stats = { read: 0, fresh: 0, duplicate: 0, foreign: 0, invalid: 0, byMode: [0, 0, 0] };
+}
+
+start(sessionId, dataLength, blockSize) {
+this.sessionId = sessionId;
+this.dataLength = dataLength;
+this.blockSize = blockSize;
+this.blockCount = Math.max(1, Math.ceil(dataLength / blockSize));
+this.known = new Uint8Array(this.blockCount);
+this.blocks = new Array(this.blockCount);
+this.waiting = Array.from({ length: this.blockCount }, () => []);
+this.knownCount = 0;
+this.seen = new Set();
+}
+
+push(frame) {
+if (frame.length <= HEADER_BYTES || frame[0] !== MAGIC || (frame[1] >> 4) !== FORMAT_VERSION) {
+this.stats.invalid++;
+return "invalid";
+}
+const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+const mode = frame[1] & 0x0f;
+const sessionId = view.getUint32(2);
+const dataLength = view.getUint32(6);
+const blockSize = view.getUint16(10);
+const seed = view.getUint32(12);
+if (mode > MODE.FOUNTAIN || blockSize === 0 || frame.length < HEADER_BYTES + blockSize || dataLength === 0) {
+this.stats.invalid++;
+return "invalid";
+}
+if (this.sessionId === null) this.start(sessionId, dataLength, blockSize);
+else if (sessionId !== this.sessionId) {
+this.stats.foreign++;
+return "foreign";
+}
+this.stats.read++;
+const fountain = mode === MODE.FOUNTAIN;
+if (!fountain && seed >= this.blockCount) {
+this.stats.invalid++;
+return "invalid";
+}
+const key = (fountain ? "f" : "b") + seed;
+if (this.complete || this.seen.has(key)) {
+this.stats.duplicate++;
+return "duplicate";
+}
+this.seen.add(key);
+this.stats.fresh++;
+this.stats.byMode[mode]++;
+const payload = frame.slice(HEADER_BYTES, HEADER_BYTES + blockSize);
+const indices = fountain ? fountainIndices(seed, this.blockCount) : [seed];
+const unknown = [];
+for (const index of indices) {
+if (this.known[index]) xorInto(payload, this.blocks[index]);
+else unknown.push(index);
+}
+if (unknown.length === 1) this.resolve(unknown[0], payload);
+else if (unknown.length > 1) {
+const pending = { indices: new Set(unknown), payload };
+for (const index of unknown) this.waiting[index].push(pending);
+}
+if (this.knownCount === this.blockCount) {
+this.complete = true;
+this.freshAtComplete = this.stats.fresh;
+}
+return "fresh";
+}
+
+resolve(firstIndex, firstPayload) {
+const queue = [[firstIndex, firstPayload]];
+while (queue.length) {
+const [blockIndex, blockData] = queue.pop();
+if (this.known[blockIndex]) continue;
+this.known[blockIndex] = 1;
+this.blocks[blockIndex] = blockData;
+this.knownCount++;
+const pendings = this.waiting[blockIndex];
+this.waiting[blockIndex] = [];
+for (const pending of pendings) {
+if (!pending.indices.has(blockIndex)) continue;
+xorInto(pending.payload, blockData);
+pending.indices.delete(blockIndex);
+if (pending.indices.size === 1) {
+const [lastIndex] = pending.indices;
+pending.indices.delete(lastIndex);
+queue.push([lastIndex, pending.payload]);
+}
+}
+}
+}
+
+assemble() {
+const joined = new Uint8Array(this.blockCount * this.blockSize);
+for (let i = 0; i < this.blockCount; i++) joined.set(this.blocks[i], i * this.blockSize);
+const container = joined.subarray(0, this.dataLength);
+const intact = sessionIdOf(container, this.blockSize) === this.sessionId;
+return { container, intact };
+}
+}
+</script>
+<script>
+{
+const ZXING_URL = "https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.3/dist/iife/reader/index.js";
+const WORKER_SOURCE = `
+importScripts("${ZXING_URL}");
+const OPTIONS = { formats: ["QRCode"], tryRotate: false, tryInvert: false, tryDownscale: false, maxNumberOfSymbols: 4 };
+onmessage = async ({ data: job }) => {
+const startedAt = performance.now();
+let symbols = [];
+try {
+const results = await ZXingWASM.readBarcodes({ data: new Uint8ClampedArray(job.pixels), width: job.width, height: job.height }, OPTIONS);
+symbols = results.map((result) => ({ bytes: result.bytes, position: result.position }));
+} catch {}
+postMessage({ runId: job.runId, area: job.area, scale: job.scale, symbols, ms: performance.now() - startedAt });
+};`;
+const WORKER_COUNT = Math.min(4, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+const SCAN_MAX_SIDE = 1280;
+// 見つけたQRコードのまわりだけを読み、ときどき画面全体を読み直して新しく映ったQRコードを探す
+const REGION_PAD = 0.35;
+const REGION_TTL_MS = 1500;
+const MAX_REGIONS = 4;
+const FULL_SCAN_MS = 1500;
+const FULL_SCAN_MISSING_MS = 250;
+const MISS_STREAK_LIMIT = 3;
+const FOREIGN_LIMIT = 20;
+const METER_INTERVAL_MS = 1000;
+// 必要なコマ数はブロック数の約1+1.2/∛ブロック数倍（27ブロックで1.41倍、1463ブロックで1.11倍を試算した近&#20284;）
+const EXPECTED_OVERHEAD = 1.2;
+// 目安より多くコマが要ったときに止まって見えないよう、85%からは99%へ近づきながら遅くする
+const EASE_START = 0.85;
+const EASE_LIMIT = 0.99;
+const $ = (id) => document.getElementById(id);
+const video = $("video");
+const scanCanvas = document.createElement("canvas");
+const scanContext = scanCanvas.getContext("2d", { willReadFrequently: true });
+let run = null;
+let runCount = 0;
+
+const formatBytes = (size) =>
+size < 1024 ? size + " B" : size < 1024 * 1024 ? (size / 1024).toFixed(1) + " KB" : (size / 1024 / 1024).toFixed(1) + " MB";
+const setStatus = (text) => { $("status").textContent = text; };
+
+const workerUrl = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "text/javascript" }));
+const pool = Array.from({ length: WORKER_COUNT }, () => {
+const slot = { worker: new Worker(workerUrl), busy: true, broken: false };
+slot.worker.onmessage = (event) => {
+slot.busy = false;
+if (run && event.data.runId === run.id) run.receive(event.data);
+};
+slot.worker.onerror = () => {
+slot.busy = false;
+slot.broken = true;
+if (pool.every((each) => each.broken)) setStatus("QRコードを読む部品を読み込めませんでした");
+};
+// 最初の1回でWebAssemblyを読み込むため、カメラを向けるまでのあいだに済ませておく
+slot.worker.postMessage({ runId: 0, area: null, scale: 1, width: 1, height: 1, pixels: new ArrayBuffer(4) });
+return slot;
+});
+
+function progressRatio(decoder) {
+const total = decoder.blockCount;
+if (!total) return 0;
+if (decoder.complete) return 1;
+if (!decoder.stats.byMode[MODE.FOUNTAIN]) return decoder.knownCount / total;
+// ファウンテン符号はそろったブロックが最後に一気に増えるため、集めたコマ数を必要なコマ数の目安で割る
+const expected = total * (1 + EXPECTED_OVERHEAD / Math.cbrt(total));
+const collected = decoder.stats.fresh / expected;
+if (collected <= EASE_START) return collected;
+const room = EASE_LIMIT - EASE_START;
+return EASE_START + room * (1 - Math.exp(-(collected - EASE_START) / room));
+}
+
+function renderProgress(decoder) {
+const ratio = progressRatio(decoder);
+$("bar").style.width = ratio * 100 + "%";
+$("count").textContent = decoder.blockCount ? Math.floor(ratio * 100) + "%" : "";
+}
+
+function newMeter() {
+return { since: performance.now(), tries: 0, done: 0, hits: 0, ms: 0, fresh: 0, freshBytes: 0 };
+}
+
+function renderMeter(meter, label) {
+const seconds = (performance.now() - meter.since) / 1000;
+if (!meter.done) return;
+$("meter").textContent =
+label + "読み取り " + (meter.tries / seconds).toFixed(1) + "回/秒 · 成功 " + Math.round((meter.hits / meter.done) * 100) +
+"% · 1回 " + Math.round(meter.ms / meter.done) + "ms · 新しいコマ " + (meter.fresh / seconds).toFixed(1) + "/秒 · " +
+formatBytes(meter.freshBytes / seconds) + "/秒";
+}
+
+function clampRect(rect, width, height) {
+const x = Math.max(0, Math.floor(rect.x));
+const y = Math.max(0, Math.floor(rect.y));
+const right = Math.min(width, Math.ceil(rect.x + rect.w));
+const bottom = Math.min(height, Math.ceil(rect.y + rect.h));
+return { x, y, w: Math.max(1, right - x), h: Math.max(1, bottom - y) };
+}
+
+function paddedUnion(regions) {
+let left = Infinity;
+let top = Infinity;
+let right = -Infinity;
+let bottom = -Infinity;
+for (const region of regions) {
+const pad = Math.max(region.w, region.h) * REGION_PAD;
+left = Math.min(left, region.x - pad);
+top = Math.min(top, region.y - pad);
+right = Math.max(right, region.x + region.w + pad);
+bottom = Math.max(bottom, region.y + region.h + pad);
+}
+return { x: left, y: top, w: right - left, h: bottom - top };
+}
+
+function symbolBox(position, area, scale) {
+const corners = [position.topLeft, position.topRight, position.bottomLeft, position.bottomRight];
+const xs = corners.map((point) => area.x + point.x / scale);
+const ys = corners.map((point) => area.y + point.y / scale);
+const left = Math.min(...xs);
+const top = Math.min(...ys);
+return { x: left, y: top, w: Math.max(...xs) - left, h: Math.max(...ys) - top };
+}
+
+function rememberRegion(regions, box, now) {
+const centerX = box.x + box.w / 2;
+const centerY = box.y + box.h / 2;
+const known = regions.find((region) =>
+centerX > region.x && centerX < region.x + region.w && centerY > region.y && centerY < region.y + region.h);
+if (known) Object.assign(known, box, { seenAt: now });
+else regions.push({ ...box, seenAt: now });
+if (regions.length > MAX_REGIONS) regions.sort((a, b) => b.seenAt - a.seenAt).length = MAX_REGIONS;
+}
+
+function startScan(onEnd) {
+if (run) run.stop();
+const current = {
+id: ++runCount,
+decoder: new FrameDecoder(),
+regions: [],
+expectedCodes: 1,
+fullScanAt: 0,
+missStreak: 0,
+startedAt: performance.now(),
+stopped: false,
+seconds: null,
+recent: newMeter(),
+total: newMeter(),
+};
+const tally = (key, amount = 1) => {
+current.recent[key] += amount;
+current.total[key] += amount;
+};
+$("meter").textContent = "";
+current.stop = () => {
+if (current.stopped) return;
+current.stopped = true;
+onEnd();
+};
+run = current;
+$("result").hidden = true;
+renderProgress(current.decoder);
+const useFrameCallback = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
+const schedule = () => (useFrameCallback ? video.requestVideoFrameCallback(step) : requestAnimationFrame(step));
+
+// ワーカーがすべて読んでいる途中なら、このコマは読まずに捨てて次の新しいコマを待つ
+function scanFrame() {
+const slot = pool.find((candidate) => !candidate.busy && !candidate.broken);
+const width = video.videoWidth;
+const height = video.videoHeight;
+if (!slot || !width || !height) return;
+const now = performance.now();
+current.regions = current.regions.filter((region) => now - region.seenAt < REGION_TTL_MS);
+const missing = current.regions.length < current.expectedCodes || current.missStreak >= MISS_STREAK_LIMIT;
+let area = { x: 0, y: 0, w: width, h: height };
+if (current.regions.length && now - current.fullScanAt < (missing ? FULL_SCAN_MISSING_MS : FULL_SCAN_MS)) {
+area = clampRect(paddedUnion(current.regions), width, height);
+} else {
+current.fullScanAt = now;
+}
+const scale = Math.min(1, SCAN_MAX_SIDE / Math.max(area.w, area.h));
+const scanWidth = Math.max(1, Math.round(area.w * scale));
+const scanHeight = Math.max(1, Math.round(area.h * scale));
+if (scanCanvas.width !== scanWidth) scanCanvas.width = scanWidth;
+if (scanCanvas.height !== scanHeight) scanCanvas.height = scanHeight;
+scanContext.drawImage(video, area.x, area.y, area.w, area.h, 0, 0, scanWidth, scanHeight);
+const pixels = scanContext.getImageData(0, 0, scanWidth, scanHeight).data.buffer;
+slot.busy = true;
+slot.worker.postMessage({ runId: current.id, area, scale, width: scanWidth, height: scanHeight, pixels }, [pixels]);
+tally("tries");
+}
+
+current.receive = (message) => {
+if (current.stopped) return;
+tally("done");
+tally("ms", message.ms);
+if (!message.symbols.length) {
+current.missStreak++;
+return;
+}
+current.missStreak = 0;
+tally("hits");
+const now = performance.now();
+for (const symbol of message.symbols) {
+const bytes = symbol.bytes;
+if (bytes.length > HEADER_BYTES && bytes[0] === MAGIC) current.expectedCodes = Math.max(1, bytes[17]);
+const pushed = current.decoder.push(bytes);
+if (pushed === "fresh") {
+tally("fresh");
+tally("freshBytes", current.decoder.blockSize);
+}
+// 発表者が流すファイルを替えたら、読み直す
+if (pushed === "foreign" && current.decoder.stats.foreign >= FOREIGN_LIMIT) {
+current.decoder = new FrameDecoder();
+current.startedAt = now;
+}
+rememberRegion(current.regions, symbolBox(symbol.position, message.area, message.scale), now);
+}
+if (current.decoder.complete && current.seconds === null) {
+current.seconds = video.srcObject ? (now - current.startedAt) / 1000 : video.currentTime;
+}
+};
+
+function step() {
+if (current.stopped) return;
+scanFrame();
+renderProgress(current.decoder);
+if (performance.now() - current.recent.since >= METER_INTERVAL_MS) {
+renderMeter(current.recent, "");
+current.recent = newMeter();
+}
+if (current.decoder.complete) {
+current.stop();
+renderMeter(current.total, "全体 ");
+showResult(current);
+return;
+}
+if (video.ended) {
+current.stop();
+renderMeter(current.total, "全体 ");
+const total = current.decoder.blockCount;
+setStatus(total ? Math.floor((current.decoder.knownCount / total) * 100) + "% で動画が終わりました" : "QRコードを読めませんでした");
+return;
+}
+schedule();
+}
+schedule();
+}
+
+function stopCamera() {
+video.srcObject?.getTracks().forEach((track) => track.stop());
+video.srcObject = null;
+}
+
+// 速く切り替わるQRコードを取りこぼさないよう60コマ/秒を先に&#38972;み、出せないカメラでは出せる範囲で撮る
+async function openCamera() {
+const base = { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } };
+try {
+return await navigator.mediaDevices.getUserMedia({ video: { ...base, frameRate: { exact: 60 } }, audio: false });
+} catch (error) {
+if (error?.name === "NotAllowedError") throw error;
+return navigator.mediaDevices.getUserMedia({ video: { ...base, frameRate: { ideal: 60 } }, audio: false });
+}
+}
+
+function showResult(current) {
+const decoder = current.decoder;
+const { container, intact } = decoder.assemble();
+if (!intact) {
+setStatus("中身が一致しませんでした。読み直してください");
+return;
+}
+const { meta, fileBytes } = unpackContainer(container);
+const blob = new Blob([fileBytes], { type: meta.type });
+const url = URL.createObjectURL(blob);
+const media = $("media");
+media.replaceChildren();
+if (meta.type.startsWith("image/")) {
+const image = document.createElement("img");
+image.src = url;
+image.alt = meta.name;
+image.className = "img-fluid rounded";
+media.append(image);
+} else if (meta.type.startsWith("video/")) {
+const clip = document.createElement("video");
+Object.assign(clip, { src: url, controls: true, playsInline: true, muted: true, loop: true, autoplay: true });
+clip.className = "w-100 rounded";
+media.append(clip);
+}
+const extra = Math.round((decoder.freshAtComplete / decoder.blockCount - 1) * 100);
+$("summary").textContent =
+meta.name + "（" + formatBytes(fileBytes.length) + "）· " + decoder.blockCount + " ブロックを " +
+decoder.freshAtComplete + " コマで復元（+" + extra + "%）· " + current.seconds.toFixed(1) + " 秒 · " +
+formatBytes(fileBytes.length / current.seconds) + "/秒";
+$("save").href = url;
+$("save").download = meta.name;
+$("result").hidden = false;
+$("result").scrollIntoView({ behavior: "smooth" });
+setStatus("届きました");
+}
+
+$("camera").addEventListener("click", async () => {
+if (run) run.stop();
+setStatus("カメラを起動しています");
+try {
+const stream = await openCamera();
+video.removeAttribute("src");
+video.srcObject = stream;
+await video.play();
+setStatus("PCのQRコードに向けてください");
+startScan(stopCamera);
+} catch {
+setStatus("カメラを使えません。「動画から読む」を使ってください");
+}
+});
+
+$("pick").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", (event) => {
+const file = event.target.files?.[0];
+event.target.value = "";
+if (!file) return;
+if (run) run.stop();
+video.srcObject = null;
+video.src = URL.createObjectURL(file);
+video.playbackRate = 0.5;
+video.onloadedmetadata = () => {
+video.playbackRate = 0.5;
+setStatus("動画から読んでいます");
+startScan(() => video.pause());
+video.play().catch(() => setStatus("この動画は開けません"));
+};
+});
+}
+</script>
+</body>
+</html>
